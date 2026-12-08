@@ -85,8 +85,12 @@ is the agreement of the fields with the sessions' references
 (``fit_session_references``: the SA's cavity-corrected masks, the
 session's own cavity voxels excluded from the model and the reference,
 and in every later session the post-op cavity, i.e. the solver's
-resection cavity, excluded as well; FIT_LABEL_CONVENTIONS, since
-2026-09-28: fit directories set up before are refused). The reference
+resection cavity, excluded as well, and from the first session after a
+re-resection on that session's cavity voxels too, i.e. the solver's
+re-resection cavity (the SA's module docstring, Re-resection: a session
+marked event_before_next = re-resection in the tsv, the surgery
+RERESECTION_DAYS_AFTER_SCAN days after its scan); FIT_LABEL_CONVENTIONS,
+since 2026-09-28: fit directories set up before are refused). The reference
 core core_s is the SA's: the necrotic and the enhancing tumour (labels 1
 and 3; a pre-op segmentation with label 4 is refused, since 2026-10-02)
 in the pre-op session and the enhancing tumour alone
@@ -161,11 +165,21 @@ The objective's sessions are --sessions (default 01-08: the pre-op session
 ses-01 and the later sessions; the pre-op session and every requested
 later session are simulated and recorded, and only the requested ones
 enter the sums; with --objective preop the pre-op session alone), weighted
-by --session-weights (ses-01=1,ses-02=1,...; default 1 per later session
-and PREOP_SESSION_WEIGHT (2) for the pre-op session, so by default the
-pre-op scan counts twice as much as one later scan; 1 for the pre-op
-session alone; until 2026-11-20 the default pre-op weight was 0.5 times
-the later sessions' summed weight). A session whose Dice is NaN at a threshold (with the plain
+by --session-weights (ses-01=1,ses-02=1,...; default, the SA's
+``objective_weights``: 1 per session whose reference core holds tumour,
+the pre-op one included (PREOP_SESSION_WEIGHT, 1), and
+EMPTY_SESSIONS_WEIGHT (1) shared equally by all the sessions whose
+reference core is empty (``empty_objective_sessions``: no label 3 outside
+the excluded cavities), so that the tumour-free exams together count as
+one exam with tumour however many there are; a named session takes its
+given weight. --preop-weight-factor (default 1) multiplies the pre-op
+session's default weight: with 2 the pre-op scan counts twice as much as
+one later exam with tumour (it cannot be combined with a --session-weights
+entry for the pre-op session, and a fit directory keeps the weights of its
+spec.json whatever is given on resume). Since 2026-11-30; from 2026-11-20 every later session
+weighed 1 and the pre-op one 2, before that the pre-op weight was 0.5
+times the later sessions' summed weight; a fit directory keeps the
+weights of its spec.json). A session whose Dice is NaN at a threshold (with the plain
 Dice of the earlier fits: the model and the reference both empty; with
 the soft Dice only a session without a necrotic label, in the necrotic
 mean) is dropped from
@@ -226,8 +240,9 @@ evaluation (``FitProblem.derive``):
                 records whether the clamp was active. The timeline is the
                 SA's at that preop_time (``Timeline.model_days``:
                 resection_time, time_after_resection, rt_times,
-                chemo_times, chemo_doses and the session moments
-                t_pre + offset_s).
+                chemo_times, chemo_doses, the session moments
+                t_pre + offset_s and, in a design with a re-resection,
+                reresection_time).
   seed position seed_bbox_x/y/z in [0, 1] map onto the seedable voxels of
                 ``patient_seed_geometry`` (pre-op core, labels 1 and 3,
                 with wm + gm >= min_tissue_fraction): with lo, hi
@@ -275,8 +290,9 @@ inert on the agreement QoIs; chemo_decay_rate 9.24
 comes from the base config (--config, default per --solver:
 fisher_kpp_jax/configs/FKPPSolver_stupp.json or
 TwoCompartmentWithNutrientFKPPSolver_stupp.json) with the patient's tissue
-maps, resection_cavity (the post-op session's label 4) and rt_dose set as
-the SA's ``run_config`` sets them (its signature takes a SearchSpace, so
+maps, resection_cavity (the post-op session's label 4), rt_dose and, in a
+design with a re-resection, reresection_cavity (label 4 of the first
+session after it) set as the SA's ``run_config`` sets them (its signature takes a SearchSpace, so
 the assembly is repeated here with the same keys, ``FitProblem.config_of``).
 The unit-cube <-> physical mapping is ``FitSpace.to_physical`` /
 ``FitSpace.to_unit`` (pure; to_unit is the inverse of transform_factor) and
@@ -596,7 +612,7 @@ import sys
 import time
 import traceback
 import warnings
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from multiprocessing import get_context
@@ -635,6 +651,7 @@ from patient_sensitivity_analysis import (  # noqa: E402
     OBJECTIVE_GRID_CORE,
     OBJECTIVE_LOSSES,
     PATIENT_VOLUME_KEYS,
+    EMPTY_SESSIONS_WEIGHT,
     PREOP_SESSION_WEIGHT,
     SOFT_DICE_EPSILON_ML,
     THRESHOLD_GRID_CORE as SA_THRESHOLD_GRID_CORE,
@@ -654,6 +671,7 @@ from patient_sensitivity_analysis import (  # noqa: E402
     crop_box,
     dice_pair,
     distinct_runs,
+    empty_core_sessions,
     format_timeline,
     load_segmentation,
     model_core_mask,
@@ -725,10 +743,13 @@ DEFAULT_SESSIONS = "01-08"  # the objective's sessions, the pre-op one included 
 # OBJECTIVE_GRID_CORE with its floor, OBJECTIVE_LOSSES, ``dice_pair``,
 # ``model_core_mask``, ``objective_session_references``,
 # ``weighted_session_mean`` and ``region_mean``.
-# The pre-op session's weight (``parse_session_weights``): unless
-# --session-weights names it, the pre-op weight is PREOP_SESSION_WEIGHT (2,
-# against 1 per later session). An objective of the pre-op session alone
-# weighs it 1.
+# The default session weights (``parse_session_weights``): unless
+# --session-weights names a session, a session with tumour in its reference
+# core weighs 1 (the pre-op one PREOP_SESSION_WEIGHT, 1) and the sessions
+# with an empty reference core share EMPTY_SESSIONS_WEIGHT (1). An
+# objective of the pre-op session alone weighs it 1. --preop-weight-factor
+# multiplies the pre-op session's default weight.
+DEFAULT_PREOP_WEIGHT_FACTOR = 1.0
 # The fit's masks (``fit_session_references``, since 2026-09-28): the SA's,
 # with every later session's cavity also covering the post-op cavity (the
 # solver's resection cavity), so the region the model keeps empty is never
@@ -1012,14 +1033,22 @@ def parse_preop_time_range(text: str) -> tuple[float, float]:
 
 
 def parse_session_weights(
-    text: str | Mapping[str, Any], session_ids: Sequence[str], preop_id: str | None = None
+    text: str | Mapping[str, Any],
+    session_ids: Sequence[str],
+    preop_id: str | None = None,
+    empty: Collection[str] = (),
+    preop_weight_factor: float = DEFAULT_PREOP_WEIGHT_FACTOR,
 ) -> dict[str, float]:
     """
     The objective's session weights from "ses-01=1,ses-02=1,..." (or a
     mapping): every named session must be one of the objective's sessions,
     an unnamed later one weighs 1, an unnamed pre-op session (preop_id)
-    weighs PREOP_SESSION_WEIGHT (1 when it is the only session), no
-    weight is negative and at least
+    weighs PREOP_SESSION_WEIGHT times preop_weight_factor
+    (--preop-weight-factor; 1 when it is the only session, whatever the
+    factor; a factor other than 1 with a named pre-op session is refused),
+    an unnamed session of ``empty`` (the objective's sessions with an empty
+    reference core) weighs EMPTY_SESSIONS_WEIGHT divided by the number of
+    the objective's empty sessions, no weight is negative and at least
     one is positive. A spec's recorded weights name every session, so a
     resumed fit keeps its own.
     """
@@ -1036,8 +1065,20 @@ def parse_session_weights(
     if unknown:
         raise ValueError(f"--session-weights: session(s) {unknown} are not among the objective's {list(session_ids)}.")
     weights = {sid: float(given.get(sid, 1.0)) for sid in session_ids}
+    factor = float(preop_weight_factor)
+    if not np.isfinite(factor) or factor < 0:
+        raise ValueError(f"--preop-weight-factor must be finite and nonnegative, got {preop_weight_factor!r}.")
+    if preop_id in given and factor != DEFAULT_PREOP_WEIGHT_FACTOR:
+        raise ValueError(
+            f"--preop-weight-factor {factor:g} and a --session-weights entry for the pre-op session {preop_id} "
+            f"({given[preop_id]:g}) are both given; give one of the two."
+        )
     if preop_id in weights and preop_id not in given:
-        weights[preop_id] = PREOP_SESSION_WEIGHT if len(weights) > 1 else 1.0
+        weights[preop_id] = PREOP_SESSION_WEIGHT * factor if len(weights) > 1 else 1.0
+    without_tumour = [sid for sid in session_ids if sid in set(empty)]
+    for sid in without_tumour:
+        if sid not in given:
+            weights[sid] = EMPTY_SESSIONS_WEIGHT / len(without_tumour)
     if any(not np.isfinite(w) or w < 0 for w in weights.values()):
         raise ValueError(f"--session-weights must be finite and nonnegative, got {weights}.")
     if not any(w > 0 for w in weights.values()):
@@ -1627,6 +1668,9 @@ class Objective:
         scope: "full" or "preop" (OBJECTIVE_SCOPES, --objective).
         dice: The Dice J averages, "soft" or "plain" (DICE_MODES).
         epsilon_ml: The soft Dice's epsilon in mL.
+        preop_weight_factor: The --preop-weight-factor the weights were
+            built with (recorded; the weights hold its effect); None when
+            the weights were given for every session (a fit directory's).
     """
 
     mode: str
@@ -1635,6 +1679,7 @@ class Objective:
     scope: str = DEFAULT_OBJECTIVE_SCOPE
     dice: str = DEFAULT_DICE
     epsilon_ml: float = SOFT_DICE_EPSILON_ML
+    preop_weight_factor: float | None = None
 
     def __post_init__(self) -> None:
         if self.mode not in LOSS_MODES:
@@ -1777,6 +1822,12 @@ class Objective:
             ),
             "sessions": list(self.session_ids),
             "weights": dict(self.weights),
+            "weight_rule": (
+                f"unless --session-weights names a session: 1 per session whose reference core holds tumour (the pre-op "
+                f"session {PREOP_SESSION_WEIGHT:g} times --preop-weight-factor); the sessions whose reference core is "
+                f"empty share {EMPTY_SESSIONS_WEIGHT:g} equally (since 2026-11-30)"
+            ),
+            "preop_weight_factor": self.preop_weight_factor,
             "grid_core": list(THRESHOLD_GRID_CORE),
             "grid_edema": list(THRESHOLD_GRID_EDEMA),
             "grid_necrotic": list(THRESHOLD_GRID_NECROTIC),
@@ -2021,7 +2072,8 @@ class FitProblem:
         seed fractions (one row of gaussian_seed_positions per seed; the
         shared width and mass as scalars, broadcast by the solver), the
         patient's tissue maps, cavity and dose map, the
-        timeline at the point's preop_time, the fixed n_steps of the
+        timeline at the point's preop_time (with the day and the cavity
+        of a re-resection, when the design has one), the fixed n_steps of the
         resolution factor and the session snapshot days; the "_fit" entry
         records the point (stripped before the solver sees the config,
         ``read_config_from_mapping``). With the objective scope "preop"
@@ -2056,6 +2108,13 @@ class FitProblem:
                 },
                 "rt_dose": str(self.data.dose),
             }
+            reresection = self.data.reresection
+            if reresection is not None:
+                schedule["reresection_time"] = days["reresection_time"]
+                volumes["reresection_cavity"] = {
+                    "segmentation": str(self.data.segmentations[reresection[1].id]),
+                    "label": LABEL_CAVITY,
+                }
         dt = stopping_time / n_steps
         snapshot_days = session_snapshot_days(days["snapshots"], dt)
         if len(set(snapshot_days.values())) != len(snapshot_days):
@@ -2182,6 +2241,7 @@ def build_problem(
     n_seeds: int = DEFAULT_N_SEEDS,
     dice: str = DEFAULT_DICE,
     soft_dice_epsilon_ml: float = SOFT_DICE_EPSILON_ML,
+    preop_weight_factor: float = DEFAULT_PREOP_WEIGHT_FACTOR,
 ) -> FitProblem:
     """
     Assemble the fit problem: the solver (SOLVER_MODES), the base config,
@@ -2218,8 +2278,17 @@ def build_problem(
         objective_ids: tuple[str, ...] = (preop_id,)
     else:
         objective_ids = tuple(s.id for s in selected if s.id in set(requested))
-    weights = parse_session_weights(session_weights, objective_ids, preop_id)
-    objective = Objective(loss, objective_ids, weights, objective_scope, dice, float(soft_dice_epsilon_ml))
+    # The sessions without tumour in their reference core share one weight;
+    # recorded weights that name every session (a fit directory's) need no masks.
+    empty: list[str] = []
+    all_named = isinstance(session_weights, Mapping) and set(objective_ids) <= {str(key) for key in session_weights}
+    if objective_scope != "preop" and not all_named:
+        empty = empty_objective_sessions(data)
+    weights = parse_session_weights(session_weights, objective_ids, preop_id, empty, preop_weight_factor)
+    objective = Objective(
+        loss, objective_ids, weights, objective_scope, dice, float(soft_dice_epsilon_ml),
+        None if all_named else float(preop_weight_factor),
+    )
     doses = protocol if protocol is not None else protocol_from_config(base)
     timeline = build_timeline(data.sessions, doses)
     horizon_offset = 0 if objective_scope == "preop" else timeline.horizon_offset
@@ -2304,6 +2373,14 @@ def problem_from_fit_dir(fit_dir: Path, spec: Mapping[str, Any]) -> FitProblem:
     for key in ("snapshot_offsets", "chemo_offsets", "chemo_doses", "resection", "rt_fractions"):
         if json.dumps(rebuilt[key], sort_keys=True) != json.dumps(spec["timeline"][key], sort_keys=True):
             raise RuntimeError(f"the rebuilt timeline differs from {fit_dir / SPEC_FILE} in {key}; the schedule constants changed?")
+    # A re-resection is in the timeline record only when the design has one;
+    # a fit set up without it must not gain one (the tsv's event column).
+    if json.dumps(rebuilt.get("reresection"), sort_keys=True) != json.dumps(spec["timeline"].get("reresection"), sort_keys=True):
+        raise RuntimeError(
+            f"the rebuilt timeline's re-resection {rebuilt.get('reresection')} differs from {fit_dir / SPEC_FILE}'s "
+            f"{spec['timeline'].get('reresection')}; the session labels' event column or RERESECTION_DAYS_AFTER_SCAN changed "
+            "since the fit was set up."
+        )
     if problem.space.names != list(spec["parametrisation"]["factor_names"]):
         raise RuntimeError(f"the factor order of {fit_dir / 'search_space.json'} differs from the spec's.")
     grids = [("grid_core", THRESHOLD_GRID_CORE), ("grid_edema", THRESHOLD_GRID_EDEMA)]
@@ -2404,9 +2481,25 @@ def fit_session_references(
     the core, the whole and the necrotic reference (label LABEL_NECROTIC
     after the cavity correction; scored by --loss core+necrotic only)
     restricted to it. The necrotic correction is the SA's: the union of
-    earlier cavities it uses holds the post-op cavity already.
+    earlier cavities it uses holds the post-op cavity already. With a
+    re-resection (a session record marked event_before_next), the first
+    session after it and every later one exclude that session's label-4
+    voxels as well, the solver's re-resection cavity.
     """
     return objective_session_references(segmentations, sessions, resection_cavity)
+
+
+def empty_objective_sessions(data: PatientData) -> list[str]:
+    """
+    The sessions of the patient's design whose reference core is empty
+    under the fit's masks (``fit_session_references``; later sessions:
+    no enhancing tumour outside the excluded cavities), by id; they share
+    one weight (``parse_session_weights``). Loads every segmentation.
+    """
+    records = [{**s.record(), "segmentation": str(data.segmentation(s))} for s in data.sessions]
+    segmentations = [load_segmentation(record["segmentation"])[0] for record in records]
+    cavity = next(seg for seg, s in zip(segmentations, data.sessions, strict=True) if s.id == data.cavity_session) == LABEL_CAVITY
+    return empty_core_sessions(fit_session_references(segmentations, records, cavity))
 
 
 def session_frames(
@@ -2610,6 +2703,7 @@ def save_resolve(run_dir: Path, result: Any, config: Mapping[str, Any], fit: Map
             "n_steps": result.n_steps,
             "dt_planned": fit["dt"],
             "resection_time": float(config["resection_time"]),  # inf (no resection, objective scope preop) is written as null
+            **({} if config.get("reresection_cavity") is None else {"reresection_time": float(config["reresection_time"])}),
             "stopping_time": float(fit["stopping_time"]),
             "snapshots": {
                 sid: {
@@ -4291,6 +4385,7 @@ def prepare_fit(args: argparse.Namespace, fit_dir: Path, gpus: Sequence[str | No
         solver_mode=args.solver,
         objective_scope=args.objective,
         n_seeds=int(args.n_seeds),
+        preop_weight_factor=float(args.preop_weight_factor),
     )
     print(f"solver: {problem.solver_class.__name__} (--solver {args.solver}); base config {problem.base.get(SOLVER_KEY)!s}", flush=True)
     checks = check_patient_data(problem.data)
@@ -4400,6 +4495,7 @@ def run_starts(args: argparse.Namespace) -> int:
         solver_mode=args.solver,
         objective_scope=args.objective,
         n_seeds=int(args.n_seeds),
+        preop_weight_factor=float(args.preop_weight_factor),
     )
     sweep_dir = None if args.no_sweep_init else Path(args.init_from_sweep)
     starts, record = resolve_starts(problem, sweep_dir, int(args.top), args.init_values, float(args.min_start_distance))
@@ -4451,7 +4547,14 @@ def _add_problem_args(parser: argparse.ArgumentParser) -> None:
             f"(default {DEFAULT_SESSIONS}); with --objective preop they only assemble the patient data, the pre-op session alone is scored"
         ),
     )
-    parser.add_argument("--session-weights", default="", help="weights 'ses-01=1,ses-02=1,...' (default 1 per later session, PREOP_SESSION_WEIGHT = 2 for the pre-op one)")
+    parser.add_argument(
+        "--preop-weight-factor", type=float, default=DEFAULT_PREOP_WEIGHT_FACTOR,
+        help=(
+            "multiplies the pre-op session's default weight: 2 = the pre-op scan counts twice as much as one later exam "
+            f"with tumour (default {DEFAULT_PREOP_WEIGHT_FACTOR:g}; not together with a --session-weights entry for the pre-op session)"
+        ),
+    )
+    parser.add_argument("--session-weights", default="", help="weights 'ses-01=1,ses-02=1,...' (default 1 per session with tumour in its reference core, the pre-op one included, and 1 shared by all sessions without)")
     parser.add_argument(
         "--loss", choices=LOSS_MODES, default=None,
         help="the profiled objective (default per --solver: " + ", ".join(f"{m} {l}" for m, l in DEFAULT_LOSSES.items()) + ")",

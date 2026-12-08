@@ -62,6 +62,8 @@ def neutral_treatment_params(shape: tuple[int, int, int], **overrides) -> dict:
         resection_time=2.0,
         time_after_resection=HORIZON - 2.0,
         resection_cavity=np.zeros(shape, dtype=bool),
+        reresection_time=6.0,
+        reresection_cavity=np.zeros(shape, dtype=bool),
         chemo_times=np.array([1.0, 3.0, 5.0]),
         chemo_doses=np.array([75.0, 75.0, 75.0]),
         chemo_kill_rate=0.0,

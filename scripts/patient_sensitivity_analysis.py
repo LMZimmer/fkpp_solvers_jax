@@ -52,7 +52,9 @@ Everything is in the patient's pre-op space at 1 mm, preprocessed:
   later:    <root>/<patient>/<session>/longitudinal/recurrence_preop.nii.gz
   dose:     <root>/<patient>/<CRT start session>/longitudinal/dose_warped_longitudinal.nii.gz
   sessions: the tsv (columns subject, session, label, date; a date with a
-            trailing '*' is an approximate one, recorded as such)
+            trailing '*' is an approximate one, recorded as such; an
+            optional column event_before_next, whose value re-resection
+            marks a second surgery between that session and the next)
 The pre-op session is the one labelled preop, the post-op one the one
 labelled postop, the CRT start session the first follow-up after it; the
 later sessions analysed are --sessions (which must hold the post-op
@@ -78,6 +80,22 @@ the dose map's range and nonzero volume and checks the shapes and
 affines against the pre-op segmentation's (nothing is resampled; a
 mismatch is an error) before sampling anything (``check_patient_data``;
 the record goes into spec.json under data_checks).
+
+Re-resection. A session whose event_before_next is re-resection is
+followed by a second surgery (``reresection_sessions``). When a later
+session of the design follows it, the run performs the surgery
+RERESECTION_DAYS_AFTER_SCAN (14) days after the marked scan (the data
+hold no surgery date; the day must lie before the next session of the
+design) and its cavity is label 4 of the first session of the design
+after the marked one, exactly as the post-op session's label 4 is the
+first surgery's: the solver empties it and removes it from the domain
+from that day on (config entries reresection_time and
+reresection_cavity), the first cavity staying removed. The marked
+session must be part of the design when a later session is; a design
+that ends with the marked session has no re-resection (it lies after
+the run). The sessions' records in spec.json carry the mark
+("event_before_next"), spec.json's patient and timeline records an entry
+"reresection"; designs without one hold neither.
 
 Clinical schedule (fixed), defined on model days relative to the CRT
 start session and NOT on calendar weekdays (the follow-up dates of the
@@ -121,6 +139,8 @@ session date. The run configs hold resection_time = t_pre + resection
 offset, time_after_resection = last session offset - resection offset,
 the shifted rt_times, chemo_times (with chemo_doses) and
   resection_cavity = {"segmentation": <post-op recurrence_preop.nii.gz>, "label": 4}
+  reresection_time, reresection_cavity = the same for a re-resection
+            (Re-resection above), only in a design with one
   rt_dose = <dose map>  (the solver's TOTAL dose over all fractions: the
             per-fraction dose is rt_dose / len(rt_times); the design step
             prints the map's maximum and warns when it is not a plausible
@@ -299,12 +319,19 @@ They differ from the QoIs above in four ways:
   masks     the objective's (``objective_session_references``): the masks
             above with, in every later session, the post-op session's
             label-4 voxels (the solver's resection cavity, which the
-            model keeps empty) excluded as well; the pre-op reference
-            core is labels 1 and 3 for both solvers
+            model keeps empty) excluded as well, and from the first
+            session after a re-resection on also that session's label-4
+            voxels (the solver's re-resection cavity); the pre-op
+            reference core is labels 1 and 3 for both solvers
   sessions  EVERY session counts, the pre-op one included, with the
-            weights of ``objective_weights``: 1 per later session and
-            PREOP_SESSION_WEIGHT (2) for the pre-op session, which
-            so counts twice as much as one later scan
+            weights of ``objective_weights``: 1 per session whose
+            reference core (the objective's mask) holds tumour, the
+            pre-op one among them (PREOP_SESSION_WEIGHT, 1), and
+            EMPTY_SESSIONS_WEIGHT (1) shared equally by all the sessions
+            whose reference core is empty, so that the tumour-free exams
+            together count as one exam with tumour however many there
+            are (since 2026-11-30; before, every later session weighed 1
+            and the pre-op one 2)
   loss      OBJECTIVE_LOSSES. standard (core): J(tau_c) = the weighted
             mean over the sessions of the core's soft Dice. twospecies
             (core+necrotic): J(tau_c, tau_n) = the equal-weight mean of
@@ -405,7 +432,7 @@ import threading
 import time
 import traceback
 import warnings
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta, timezone
@@ -538,6 +565,14 @@ DOSE_FILE = "longitudinal/dose_warped_longitudinal.nii.gz"
 DOSE_CLIPPED_FILE = "rt_dose_clipped.nii.gz"  # in the sweep directory (``nonnegative_dose``)
 SESSION_COLUMNS: tuple[str, ...] = ("subject", "session", "label", "date")
 LABEL_PREOP, LABEL_POSTOP, LABEL_FOLLOWUP = "preop", "postop", "followup"
+# The optional tsv column naming what happens between a session and the
+# next one, its normalised values (``normalise_label``; an empty cell is
+# no event) and the day of a re-resection after the marked scan (the data
+# hold no surgery date).
+SESSION_EVENT_COLUMN = "event_before_next"
+EVENT_RERESECTION = "reresection"
+KNOWN_EVENTS: tuple[str, ...] = (EVENT_RERESECTION,)
+RERESECTION_DAYS_AFTER_SCAN = 14
 
 # Segmentation labels (all tumour segmentations) and the compartments.
 LABEL_NECROTIC, LABEL_EDEMA, LABEL_ENHANCING, LABEL_CAVITY = 1, 2, 3, 4
@@ -649,12 +684,16 @@ def script_factors(solver_mode: str = DEFAULT_SOLVER_MODE) -> tuple[str, ...]:
 TIMELINE_KEYS: tuple[str, ...] = (
     "resection_time",
     "time_after_resection",
+    "reresection_time",
     "chemo_times",
     "chemo_doses",
     "rt_times",
     "snapshot_times",
 )
-PATIENT_VOLUME_KEYS: tuple[str, ...] = (*TISSUE_FILES, *DERIVED_VOLUME_KEYS)
+# reresection_cavity is set per run like the two derived volumes, but only
+# in a design with a re-resection (it is not among DERIVED_VOLUME_KEYS,
+# which every run config must hold).
+PATIENT_VOLUME_KEYS: tuple[str, ...] = (*TISSUE_FILES, *DERIVED_VOLUME_KEYS, "reresection_cavity")
 
 THRESHOLD_MODES: tuple[str, ...] = ("profiled", "sampled")
 DEFAULT_THRESHOLD_MODE = "sampled"
@@ -692,11 +731,17 @@ REGION_THRESHOLD_COLUMNS: dict[str, str] = {
 #   SOFT_DICE_EPSILON_ML  the epsilon of the soft Dice (``dice_pair``): 500
 #                         voxels at 1 mm
 #   PREOP_SESSION_WEIGHT  the pre-op session's weight, every later session
-#                         weighing 1 (``objective_weights``): the pre-op scan
-#                         counts twice as much as one later scan (since
-#                         2026-11-20; before, the pre-op weight was a multiple
-#                         of the later sessions' summed weight: 1.0 times it
-#                         from 2026-10-27 to 2026-10-28, then 0.5 times it)
+#                         with tumour in its reference core weighing 1
+#                         (``objective_weights``): 1, the pre-op scan counts
+#                         like any other scan with tumour (since 2026-11-30;
+#                         2 from 2026-11-20; before, a multiple of the later
+#                         sessions' summed weight: 1.0 times it from
+#                         2026-10-27 to 2026-10-28, then 0.5 times it)
+#   EMPTY_SESSIONS_WEIGHT the weight all sessions with an empty reference
+#                         core share equally (since 2026-11-30; before, each
+#                         weighed 1): many tumour-free exams otherwise
+#                         outweigh the few that show the recurrence and pull
+#                         the fit towards no regrowth
 #   OBJECTIVE_GRID_CORE   the profiled core thresholds: THRESHOLD_GRID_CORE
 #                         without the values below
 #                         OBJECTIVE_CORE_THRESHOLD_FLOOR (since 2026-09-27: a
@@ -705,7 +750,8 @@ REGION_THRESHOLD_COLUMNS: dict[str, str] = {
 # The necrotic region is profiled on THRESHOLD_GRID_NECROTIC.
 OBJECTIVE_LOSSES: dict[str, str] = {"standard": "core", "twospecies": "core+necrotic"}
 SOFT_DICE_EPSILON_ML = 0.5
-PREOP_SESSION_WEIGHT = 2.0
+PREOP_SESSION_WEIGHT = 1.0
+EMPTY_SESSIONS_WEIGHT = 1.0
 OBJECTIVE_CORE_THRESHOLD_FLOOR = 0.5
 OBJECTIVE_GRID_CORE: tuple[float, ...] = tuple(t for t in THRESHOLD_GRID_CORE if t >= OBJECTIVE_CORE_THRESHOLD_FLOOR)  # 0.50..0.85
 if not OBJECTIVE_GRID_CORE:
@@ -865,12 +911,15 @@ class Session:
             (``normalise_label``).
         date: The scan date.
         approximate: Whether the tsv marks the date with a trailing '*'.
+        event_before_next: The normalised event between this session and
+            the next one (KNOWN_EVENTS: "reresection"), "" for none.
     """
 
     id: str
     label: str
     date: date
     approximate: bool = False
+    event_before_next: str = ""
 
     @property
     def prefix(self) -> str:
@@ -878,7 +927,11 @@ class Session:
         return self.id.replace("-", "") + "_"
 
     def record(self) -> dict[str, Any]:
-        return {"id": self.id, "label": self.label, "date": self.date.isoformat(), "approximate": self.approximate}
+        """The spec.json record; the event entry only when there is one."""
+        record: dict[str, Any] = {"id": self.id, "label": self.label, "date": self.date.isoformat(), "approximate": self.approximate}
+        if self.event_before_next:
+            record[SESSION_EVENT_COLUMN] = self.event_before_next
+        return record
 
 
 def normalise_label(text: str) -> str:
@@ -896,11 +949,13 @@ def parse_tsv_date(text: str) -> tuple[date, bool]:
 
 def read_session_labels(path: str | Path, patient: str) -> list[Session]:
     """
-    The patient's rows of the session-labels tsv, in file order.
+    The patient's rows of the session-labels tsv, in file order. The
+    column SESSION_EVENT_COLUMN is optional (a tsv without it has no
+    events).
 
     Raises:
-        ValueError: The tsv lacks one of SESSION_COLUMNS, or has no row
-            for the patient.
+        ValueError: The tsv lacks one of SESSION_COLUMNS, has no row for
+            the patient, or holds an event not among KNOWN_EVENTS.
     """
     path = Path(path)
     if not path.is_file():
@@ -916,8 +971,54 @@ def read_session_labels(path: str | Path, patient: str) -> list[Session]:
     sessions = []
     for row in rows:
         scan_date, approximate = parse_tsv_date(row["date"])
-        sessions.append(Session(row["session"].strip(), normalise_label(row["label"]), scan_date, approximate))
+        event = normalise_label(row.get(SESSION_EVENT_COLUMN) or "")
+        if event and event not in KNOWN_EVENTS:
+            raise ValueError(
+                f"{path}: {patient} {row['session'].strip()} has the {SESSION_EVENT_COLUMN} {row[SESSION_EVENT_COLUMN]!r}; "
+                f"known events: {list(KNOWN_EVENTS)}."
+            )
+        sessions.append(Session(row["session"].strip(), normalise_label(row["label"]), scan_date, approximate, event))
     return sessions
+
+
+def reresection_index(events: Sequence[str]) -> int | None:
+    """
+    The position of a design's re-resection among its sessions: given
+    every session's event_before_next in the design's order (the pre-op
+    session first, then by date), the index of the first session after
+    the one marked EVENT_RERESECTION, whose label 4 is the surgery's
+    cavity. None when no session is marked or the marked one is the last
+    (the surgery then lies after the run).
+
+    Raises:
+        ValueError: More than one marked session is followed by another
+            session (the solver takes one re-resection).
+    """
+    marked = [index for index, event in enumerate(events) if event == EVENT_RERESECTION and index < len(events) - 1]
+    if len(marked) > 1:
+        raise ValueError(f"{len(marked)} sessions of the design are followed by a re-resection; the solver takes one.")
+    return marked[0] + 1 if marked else None
+
+
+def reresection_sessions(sessions: Sequence[Session]) -> tuple[Session, Session] | None:
+    """
+    The re-resection of a design (the module docstring's Re-resection):
+    (the session marked EVENT_RERESECTION, the first session after it),
+    the sessions given in the design's order; None when the design has
+    none (``reresection_index``).
+
+    Raises:
+        ValueError: The marked session is the pre-op one or lies before
+            the post-op session (a re-resection follows the resection).
+    """
+    index = reresection_index([s.event_before_next for s in sessions])
+    if index is None:
+        return None
+    marked, following = sessions[index - 1], sessions[index]
+    postop = next((s for s in sessions if s.label == LABEL_POSTOP), None)
+    if marked.label == LABEL_PREOP or (postop is not None and marked.date < postop.date):
+        raise ValueError(f"{marked.id} ({marked.label}) is marked as followed by a re-resection, but the resection is not before it.")
+    return marked, following
 
 
 def parse_sessions(text: str) -> list[str]:
@@ -950,7 +1051,8 @@ def select_sessions(sessions: Sequence[Session], later_ids: Sequence[str]) -> li
         ValueError: Not exactly one pre-op row; a requested id not in the
             tsv; a later session not after the pre-op scan; the post-op
             session (the cavity's source) not requested, or not exactly
-            one row labelled postop.
+            one row labelled postop; a session followed by a re-resection
+            not requested although a later one is.
     """
     preops = [s for s in sessions if s.label == LABEL_PREOP]
     if len(preops) != 1:
@@ -970,6 +1072,16 @@ def select_sessions(sessions: Sequence[Session], later_ids: Sequence[str]) -> li
             f"the later sessions must hold exactly one session labelled {LABEL_POSTOP} (the resection "
             f"cavity's source), got {[s.id for s in postops]} among {[s.id for s in later]}."
         )
+    requested = {s.id for s in later}
+    for marked in sessions:
+        if marked.event_before_next != EVENT_RERESECTION or marked.id in requested or marked.id == preop.id:
+            continue
+        after = [s.id for s in later if s.date > marked.date]
+        if after:
+            raise ValueError(
+                f"{marked.id} is followed by a re-resection and is not among the requested sessions, but {after} after "
+                "it are: the run would miss the surgery. Request it as well, or end the design before it."
+            )
     return [preop, *later]
 
 
@@ -989,6 +1101,9 @@ class PatientData:
         cavity_session: The post-op session (label 4 is the cavity).
         dose_session: The CRT start session (holds the dose map).
         dose: The dose map.
+
+    A re-resection is not a field: it follows from the sessions
+    (``reresection``).
     """
 
     patient: str
@@ -1013,8 +1128,15 @@ class PatientData:
         """The segmentation file of a session (pre-op or later)."""
         return self.preop_segmentation if session.id == self.preop.id else self.segmentations[session.id]
 
+    @property
+    def reresection(self) -> tuple[Session, Session] | None:
+        """The design's re-resection (``reresection_sessions``): the
+        session it follows and the one whose label 4 is its cavity."""
+        return reresection_sessions(self.sessions)
+
     def record(self) -> dict[str, Any]:
-        return {
+        """The spec.json record; the "reresection" entry only in a design with one."""
+        record: dict[str, Any] = {
             "patient": self.patient,
             "root": str(self.root),
             "sessions": [
@@ -1026,6 +1148,20 @@ class PatientData:
             "dose_session": self.dose_session,
             "dose": str(self.dose),
         }
+        reresection = self.reresection
+        if reresection is not None:
+            record["reresection"] = {
+                "after_session": reresection[0].id,
+                "cavity_session": reresection[1].id,
+                "cavity_label": LABEL_CAVITY,
+                "rule": (
+                    f"{reresection[0].id} is marked {SESSION_EVENT_COLUMN} = re-resection; the cavity is label {LABEL_CAVITY} "
+                    f"of the first session of the design after it ({reresection[1].id}), which the solver empties and "
+                    "removes from the domain from the re-resection on and the objective's masks exclude from that "
+                    "session on"
+                ),
+            }
+        return record
 
 
 def crt_start_session(sessions: Sequence[Session]) -> Session:
@@ -1174,6 +1310,8 @@ def check_patient_data(data: PatientData) -> dict[str, Any]:
             )
 
     print(f"patient {data.patient} ({data.root}); grid {list(shape)}, voxel {zooms} mm; pre-op affine:\n{affine}")
+    reresection = data.reresection
+    resection_cavity: NDArray | None = None
     earlier_cavity: NDArray | None = None
     for session in data.sessions:
         if session.id == data.preop.id:
@@ -1197,6 +1335,23 @@ def check_patient_data(data: PatientData) -> dict[str, Any]:
             note = f"; necrotic -> cavity by earlier cavities: {n_relabelled} voxels"
             if session.id == data.cavity_session:
                 note += f"; cavity (label {LABEL_CAVITY}): {counts.get(str(LABEL_CAVITY), 0)} voxels"
+                resection_cavity = segmentation == LABEL_CAVITY
+            if reresection is not None and session.id == reresection[1].id:
+                # The solver's re-resection cavity: this session's label 4
+                # (uncorrected, like the first cavity).
+                recavity = segmentation == LABEL_CAVITY
+                n_new = int(recavity.sum()) if resection_cavity is None else int((recavity & ~resection_cavity).sum())
+                entry["reresection_cavity"] = {"n_voxels": int(recavity.sum()), "n_outside_resection_cavity": n_new}
+                note += (
+                    f"; re-resection cavity (after {reresection[0].id}; label {LABEL_CAVITY}): {int(recavity.sum())} voxels, "
+                    f"{n_new} outside the resection cavity"
+                )
+                if n_new == 0:
+                    warnings.warn(
+                        f"{session.id}: the re-resection cavity (label {LABEL_CAVITY}) holds no voxel outside the resection "
+                        "cavity; the re-resection removes nothing.",
+                        stacklevel=2,
+                    )
             cavity = corrected == LABEL_CAVITY
             earlier_cavity = cavity if earlier_cavity is None else earlier_cavity | cavity
         record["sessions"][session.id] = entry
@@ -1409,6 +1564,9 @@ class Timeline:
         adjuvant_cycles: The cycles starting within the run.
         horizon_offset: The last session's day, the end of the run.
         n_rt_dropped, n_concomitant_dropped: Events after the horizon.
+
+    A re-resection is not a field: its day follows from the sessions
+    (``reresection_offset``).
     """
 
     sessions: tuple[Session, ...]
@@ -1464,6 +1622,16 @@ class Timeline:
         return {s.id: (s.date - self.preop_date).days for s in self.sessions}
 
     @property
+    def reresection_offset(self) -> int | None:
+        """The re-resection day: RERESECTION_DAYS_AFTER_SCAN days after
+        the scan it follows (``reresection_sessions``); None in a
+        timeline without one."""
+        reresection = reresection_sessions(self.sessions)
+        if reresection is None:
+            return None
+        return self.snapshot_offsets[reresection[0].id] + RERESECTION_DAYS_AFTER_SCAN
+
+    @property
     def chemo_schedule(self) -> tuple[list[int], list[float]]:
         """(offsets, doses) of every TMZ day within the run, ascending."""
         events = [(offset, self.concomitant_dose) for offset in self.concomitant_offsets]
@@ -1475,14 +1643,17 @@ class Timeline:
     def model_days(self, preop_time: float) -> dict[str, Any]:
         """
         The run's event days for preop_time = t_pre: resection_time,
-        time_after_resection, rt_times, chemo_times, chemo_doses and the
+        time_after_resection, reresection_time (None without a
+        re-resection), rt_times, chemo_times, chemo_doses and the
         snapshot moments by session id (t_pre + offset each).
         """
         t_pre = float(preop_time)
         chemo_offsets, chemo_doses = self.chemo_schedule
+        reresection = self.reresection_offset
         return {
             "resection_time": t_pre + self.resection_offset,
             "time_after_resection": float(self.horizon_offset - self.resection_offset),
+            "reresection_time": None if reresection is None else t_pre + reresection,
             "rt_times": [t_pre + offset for offset in self.rt_offsets],
             "chemo_times": [t_pre + offset for offset in chemo_offsets],
             "chemo_doses": list(chemo_doses),
@@ -1500,7 +1671,7 @@ class Timeline:
                 for o in offsets
             ]
 
-        return {
+        record = {
             "preop_date": self.preop_date.isoformat(),
             "model_day": "t_pre + offset_days, t_pre = the row's preop_time (the seed is day 0)",
             "protocol_anchor": PROTOCOL_ANCHOR,
@@ -1551,6 +1722,18 @@ class Timeline:
             "snapshot_moment": "the state at the start of the scan day, before any event of that day (see the module docstring)",
             "horizon": {"date": self.date_of(self.horizon_offset).isoformat(), "offset_days": self.horizon_offset},
         }
+        reresection = reresection_sessions(self.sessions)
+        if reresection is not None:
+            offset = self.reresection_offset
+            record["reresection"] = {
+                "date": self.date_of(offset).isoformat(),
+                "offset_days": offset,
+                "after_session": reresection[0].id,
+                "cavity_session": reresection[1].id,
+                "days_after_scan": RERESECTION_DAYS_AFTER_SCAN,
+                "rule": f"{RERESECTION_DAYS_AFTER_SCAN} days after the scan it follows (the data hold no surgery date)",
+            }
+        return record
 
 
 def fraction_offsets(start_offset: int, n: int) -> tuple[int, ...]:
@@ -1578,11 +1761,13 @@ def build_timeline(sessions: Sequence[Session], protocol: Protocol) -> Timeline:
     cycles of ADJUVANT_DAYS_ON days, at most protocol.adjuvant_cycles of
     them and only those that start by the last session date, and every
     event after the last session dropped (counted). Calendar weekdays
-    are not used (``PROTOCOL_ANCHOR``).
+    are not used (``PROTOCOL_ANCHOR``). A re-resection follows from the
+    sessions (``Timeline.reresection_offset``).
 
     Raises:
-        ValueError: The post-op scan is not after the pre-op scan day, or
-            the resection is not before the CRT start.
+        ValueError: The post-op scan is not after the pre-op scan day, the
+            resection is not before the CRT start, or the re-resection
+            day is not before the session that shows its cavity.
     """
     sessions = tuple(sessions)
     preop = sessions[0]
@@ -1602,6 +1787,14 @@ def build_timeline(sessions: Sequence[Session], protocol: Protocol) -> Timeline:
     resection = max(offset[postop.id] - RESECTION_DAYS_BEFORE_POSTOP, 0)
     if resection >= offset[crt.id]:
         raise ValueError(f"the resection (day {resection}) is not before the CRT start (day {offset[crt.id]}).")
+    reresection = reresection_sessions(sessions)
+    if reresection is not None:
+        marked, following = reresection
+        if offset[marked.id] + RERESECTION_DAYS_AFTER_SCAN >= offset[following.id]:
+            raise ValueError(
+                f"the re-resection after {marked.id} (day {offset[marked.id]} + {RERESECTION_DAYS_AFTER_SCAN}) is not before "
+                f"{following.id} (day {offset[following.id]}), the session whose cavity it leaves."
+            )
     rt_all = fraction_offsets(offset[crt.id], protocol.n_fractions)
     concomitant_all = tuple(offset[crt.id] + i for i in range(protocol.concomitant_days))
     last_crt = max(rt_all[-1], concomitant_all[-1])
@@ -1652,6 +1845,18 @@ def format_timeline(timeline: Timeline) -> str:
     if timeline.resection_offset == 0:
         resection_note += ", on the pre-op scan day"
     events.append((timeline.resection_offset, 1, f"resection ({resection_note})"))
+    reresection = reresection_sessions(timeline.sessions)
+    if reresection is not None:
+        events.append(
+            (
+                timeline.reresection_offset,
+                1,
+                f"re-resection ({RERESECTION_DAYS_AFTER_SCAN} days after the scan {reresection[0].id}; cavity: label "
+                f"{LABEL_CAVITY} of {reresection[1].id})",
+            )
+        )
+    elif timeline.sessions[-1].event_before_next == EVENT_RERESECTION:
+        events.append((timeline.horizon_offset, 10, f"(a re-resection follows {timeline.sessions[-1].id}: after the run, not simulated)"))
     rt, conc = timeline.rt_offsets, timeline.concomitant_offsets
     events.append((timeline.crt_start_offset, 2, f"CRT start ({timeline.crt_session_id}, CRT day 0): RT fraction 1 of {N_FRACTIONS}, TMZ {timeline.concomitant_dose:g} mg/m^2 day 1 of {CONCOMITANT_DAYS}"))
     if rt:
@@ -1866,8 +2071,10 @@ def run_config(
     The config of one run: the base config with the search space's
     overrides and the sampled solver values, the patient's tissue maps,
     cavity (the post-op segmentation's label 4) and dose map, and the
-    timeline at preop_time (``Timeline.model_days``); snapshot_times stays
-    None (run-one sets it once it knows the time step).
+    timeline at preop_time (``Timeline.model_days``); in a design with a
+    re-resection also its day and cavity (reresection_time,
+    reresection_cavity; a design without one sets neither). snapshot_times
+    stays None (run-one sets it once it knows the time step).
     """
     days = timeline.model_days(preop_time)
     config: dict[str, Any] = {
@@ -1893,6 +2100,10 @@ def run_config(
     config["rt_dose"] = str(data.dose)
     for key in ("resection_time", "time_after_resection", "rt_times", "chemo_times", "chemo_doses"):
         config[key] = days[key]
+    reresection = data.reresection
+    if reresection is not None:
+        config["reresection_time"] = days["reresection_time"]
+        config["reresection_cavity"] = {"segmentation": str(data.segmentations[reresection[1].id]), "label": LABEL_CAVITY}
     config["snapshot_times"] = None
     return config
 
@@ -2082,7 +2293,7 @@ def write_design(
         "solver": solver_record(solver_mode),
         "regions": list(regions),
         "label_conventions": label_conventions(solver_mode),
-        "objective": objective_record([s.record() for s in data.sessions], solver_mode),
+        "objective": objective_record(data.record()["sessions"], solver_mode),
         "data_checks": checks,
         "dose_clipping": dose_clipping,
         "protocol": protocol.record(),
@@ -2332,6 +2543,7 @@ def run_one(config_path: str | Path, run_dir: str | Path, snapshots: Mapping[str
             "n_steps": result.n_steps,
             "dt_resolved_before_solve": dt,
             "resection_time": float(config["resection_time"]),
+            **({} if config.get("reresection_cavity") is None else {"reresection_time": float(config["reresection_time"])}),
             "stopping_time": float(config["resection_time"]) + float(config["time_after_resection"]),
             "solver": cls.__name__,
             "fields": list(fields),
@@ -2644,20 +2856,29 @@ def objective_session_references(
     resection cavity (the post-op session's label-4 voxels, which the
     solver keeps empty) excluded as well, i.e. valid = the QoIs' valid
     without the resection cavity, and the core, the whole and the
-    necrotic masks restricted to it. The pre-op session excludes nothing.
+    necrotic masks restricted to it. In a design with a re-resection
+    (``reresection_index`` of the records' SESSION_EVENT_COLUMN entries),
+    the first session after it and every later one exclude that first
+    session's label-4 voxels too (the solver's re-resection cavity). The
+    pre-op session excludes nothing.
     The pre-op core labels are CORE_LABELS for both solvers: the
     two-species objective scores the union of its thresholded P and N
     against the necrotic and the enhancing tumour before the surgery.
     """
     cavity = np.asarray(resection_cavity, dtype=bool)
+    re_index = reresection_index([str(session.get(SESSION_EVENT_COLUMN, "")) for session in sessions])
+    recavity = None if re_index is None else np.asarray(segmentations[re_index]) == LABEL_CAVITY
     out: list[Reference] = []
-    for reference, session in zip(session_references(segmentations, sessions, preop_core_labels), sessions, strict=True):
+    references = session_references(segmentations, sessions, preop_core_labels)
+    for index, (reference, session) in enumerate(zip(references, sessions, strict=True)):
         if session["label"] == LABEL_PREOP:
             out.append(reference)
             continue
         if cavity.shape != reference.valid.shape:
             raise ValueError(f"resection cavity shape {cavity.shape} differs from {session['id']}'s {reference.valid.shape}.")
         valid = reference.valid & ~cavity
+        if recavity is not None and index >= re_index:
+            valid = valid & ~recavity
         out.append(
             Reference(
                 session=reference.session,
@@ -2918,19 +3139,33 @@ def profiled_qois(densities: Mapping[str, NDArray], reference: Reference, region
 # --- the fit's objective as QoIs ---
 
 
-def objective_weights(sessions: Sequence[Mapping[str, Any]]) -> dict[str, float]:
+def empty_core_sessions(references: Sequence[Reference]) -> list[str]:
+    """The sessions whose reference core is empty (no voxel of the
+    scored core labels outside the excluded cavities), by id."""
+    return [reference.session for reference in references if not reference.core.any()]
+
+
+def objective_weights(sessions: Sequence[Mapping[str, Any]], empty: Collection[str] = ()) -> dict[str, float]:
     """
     The objective's session weights by session id (the fit's default
-    --session-weights): 1 per later session and PREOP_SESSION_WEIGHT for
-    the pre-op session (1 when it is the only session).
+    --session-weights): 1 per session with tumour in its reference core
+    (PREOP_SESSION_WEIGHT for the pre-op session; 1 when it is the only
+    session), and EMPTY_SESSIONS_WEIGHT shared equally by the sessions
+    named in ``empty``, whose reference core is empty
+    (``empty_core_sessions`` of the objective's references): the
+    tumour-free exams together count as one exam with tumour.
 
     Args:
         sessions: Records with "id" and "label".
+        empty: The ids of the sessions with an empty reference core.
     """
     weights = {str(session["id"]): 1.0 for session in sessions}
     for session in sessions:
         if session["label"] == LABEL_PREOP:
             weights[str(session["id"])] = PREOP_SESSION_WEIGHT if len(weights) > 1 else 1.0
+    without_tumour = [sid for sid in weights if sid in set(empty)]
+    for sid in without_tumour:
+        weights[sid] = EMPTY_SESSIONS_WEIGHT / len(without_tumour)
     return weights
 
 
@@ -3134,8 +3369,11 @@ def objective_qois(
 
 def objective_record(sessions: Sequence[Mapping[str, Any]], solver_mode: str = DEFAULT_SOLVER_MODE) -> dict[str, Any]:
     """The spec.json / qoi_summary.json record of the objective QoIs: the
-    loss, the Dice, the session weights, the grids, the masks, the columns."""
+    loss, the Dice, the session weights, the grids, the masks, the columns.
+    The sessions are records with "id", "label" and "segmentation" (the
+    weights depend on which reference cores are empty)."""
     regions = SOLVER_REGIONS[solver_mode]
+    empty = empty_core_sessions(_cached_objective_references(sessions))
     record: dict[str, Any] = {
         "source": (
             "the objective J of scripts/patient_cmaes_fit.py at its defaults (--objective full, the solver's default "
@@ -3151,8 +3389,14 @@ def objective_record(sessions: Sequence[Mapping[str, Any]], solver_mode: str = D
             "epsilon_ml": SOFT_DICE_EPSILON_ML,
         },
         "sessions": [str(session["id"]) for session in sessions],
-        "weights": objective_weights(sessions),
+        "weights": objective_weights(sessions, empty),
         "preop_session_weight": PREOP_SESSION_WEIGHT,
+        "empty_sessions_weight": EMPTY_SESSIONS_WEIGHT,
+        "empty_sessions": empty,
+        "weight_rule": (
+            "1 per session whose reference core holds tumour (the pre-op session: preop_session_weight); the sessions "
+            "whose reference core is empty (empty_sessions) share empty_sessions_weight equally"
+        ),
         "grid_core": list(OBJECTIVE_GRID_CORE),
         "references": (
             f"the QoIs' masks with, in every later session, the post-op session's label {LABEL_CAVITY} voxels (the "
@@ -3200,8 +3444,8 @@ def _cached_references(sessions: Sequence[Mapping[str, Any]], preop_core_labels:
 
 def _cached_objective_references(sessions: Sequence[Mapping[str, Any]]) -> list[Reference]:
     """The design's objective reference masks (``load_objective_references``),
-    cached per process on the segmentation files."""
-    key = ("objective", *(str(session["segmentation"]) for session in sessions))
+    cached per process on the segmentation files and the sessions' events."""
+    key = ("objective", *((str(session["segmentation"]), str(session.get(SESSION_EVENT_COLUMN, ""))) for session in sessions))
     if key not in _REFERENCE_CACHE:
         _REFERENCE_CACHE[key] = load_objective_references(sessions)
     return _REFERENCE_CACHE[key]
@@ -3368,7 +3612,7 @@ def run_qoi_records(
             record["voxel_volume"] = shared["voxel_volume"]
             if session["label"] != LABEL_PREOP and np.isfinite(own["dice_core"]):
                 collected.append(own["dice_core"])
-    weights = objective_weights(sessions)
+    weights = objective_weights(sessions, empty_core_sessions(objective_references))
     objective_shared, objective_rows = objective_qois(
         objective_terms, [weights[s["id"]] for s in sessions], [s["prefix"] for s in sessions], regions
     )

@@ -112,8 +112,8 @@ PINNED_DEFAULT_KEYS = frozenset({
     "gray_matter_pbmap", "white_matter_pbmap", "voxel_size_mm", "snapshot_times",
     "stopping_threshold", "stopping_mode", "volume_threshold",
     "min_tissue_fraction", "gaussian_seed_floor", "precision", "verbose", "uniform_gray_matter",
-    "resection_time", "resection_cavity", "rt_dose", "chemo_times", "chemo_doses", "chemo_kill_rate",
-    "rt_times", "rt_alpha",
+    "resection_time", "resection_cavity", "reresection_time", "reresection_cavity", "rt_dose",
+    "chemo_times", "chemo_doses", "chemo_kill_rate", "rt_times", "rt_alpha",
 })
 PHYSICAL_DEFAULT_KEYS = frozenset({
     "diffusivity_ratio", "gaussian_seed_scale", "gaussian_seed_diffusion_time", "gaussian_seed_mass",

@@ -120,7 +120,10 @@ config.json):
                   labels) as a red contour and, in every post-op and
                   follow-up panel, the resection cavity (the post-op
                   session's label 4, the one the solver removed) outlined
-                  in the palette's green, and in every panel one blue
+                  in the palette's green (from the first session after a
+                  re-resection on, the outline is the union with that
+                  session's label 4, the cavity the solver removed at the
+                  re-resection), and in every panel one blue
                   cross per seed origin (the centre of each Gaussian seed
                   kernel of the config's gaussian_seed_positions: the
                   voxel int(fraction * n) per axis on the displayed grid,
@@ -216,14 +219,17 @@ from patient_sensitivity_analysis import (  # noqa: E402
     PREOP_TIME_FACTOR,
     Protocol,
     Reference,
+    SESSION_EVENT_COLUMN,
     SOFT_DICE_EPSILON_ML,
     Session,
     build_timeline,
     dice,
     dice_pair,
     check_preop_labels,
+    empty_core_sessions,
     load_segmentation,
     objective_weights,
+    reresection_index,
     run_snapshots,
     session_references,
     session_snapshot_days,
@@ -376,7 +382,10 @@ def current_schedule(config: dict[str, Any], spec: dict[str, Any], preop_time: f
         session count and total dose before and after.
     """
     sessions = [
-        Session(s["id"], s["label"], date.fromisoformat(s["date"]), bool(s.get("approximate", False)))
+        Session(
+            s["id"], s["label"], date.fromisoformat(s["date"]), bool(s.get("approximate", False)),
+            str(s.get(SESSION_EVENT_COLUMN, "")),
+        )
         for s in spec["patient"]["sessions"]
     ]
     doses = spec["protocol"]
@@ -622,12 +631,16 @@ def render_model(
     seed_voxels: NDArray | None = None,
     dice_label: str = "Dice core",
     title: str | None = None,
+    reresection: tuple[int, NDArray] | None = None,
 ) -> None:
     """The model figure: per session the segmented tumour core of the
     display labels (necrotic + enhancing, red) and, in every session but
     the pre-op one, the resection cavity (the post-op session's label-4
     mask, green) over the field, the two contours named in a frameless
     legend above the panels; the volume curve is drawn only when given.
+    reresection, (index of the first session after a re-resection, its
+    cavity mask), widens the green outline to the union of the two
+    cavities from that session on; None for a run without one.
     seed_voxels, (n, 3) voxel indices on the fields' grid, are marked in
     every panel with one blue cross each at the in-plane position (an
     origin on another slice is projected onto slice z) and named in the
@@ -651,10 +664,14 @@ def render_model(
         title=title, title_fontproperties={"size": 14, "weight": "bold"},
     )
     image = None
-    cavity = np.rot90(np.asarray(resection_cavity, dtype=bool)[:, :, z])
-    for ax, session, field, label_volume, background, day, value in zip(
-        axes, sessions, fields, labels, backgrounds, days, dices, strict=True
+    first_cavity = np.rot90(np.asarray(resection_cavity, dtype=bool)[:, :, z])
+    both_cavities = first_cavity
+    if reresection is not None:
+        both_cavities = first_cavity | np.rot90(np.asarray(reresection[1], dtype=bool)[:, :, z])
+    for index, (ax, session, field, label_volume, background, day, value) in enumerate(
+        zip(axes, sessions, fields, labels, backgrounds, days, dices, strict=True)
     ):
+        cavity = both_cavities if reresection is not None and index >= reresection[0] else first_cavity
         ax.imshow(np.rot90(background[:, :, z]), cmap="gray", interpolation="none")
         field_slice = np.rot90(field[:, :, z])
         image = ax.imshow(
@@ -759,7 +776,7 @@ def main(argv: list[str] | None = None) -> int:
         recorded_threshold = logged_threshold(row)
         # A sweep run is scored as the fit's objective is defined now.
         soft_epsilon_ml = SOFT_DICE_EPSILON_ML
-        session_weights = objective_weights(spec["patient"]["sessions"])
+        session_weights = None  # the current rule, set once the reference masks are known
         default_name = f"best_{run_name_sweep}"
         origin = {"sweep_dir": str(sweep_dir.resolve()), "best_row": row["row_name"], "best_run": run_name_sweep}
         print(f"best row {row['row_name']} (run {run_name_sweep}): {criterion} = {criterion_value:.4f}")
@@ -884,6 +901,17 @@ def main(argv: list[str] | None = None) -> int:
             )
     else:
         references = session_references(segmentations, sessions)
+    # A re-resection of the run (its config holds the cavity): the first
+    # session after it and the cavity the solver removed, for the outline.
+    reresection: tuple[int, NDArray] | None = None
+    re_index = None if preop_only else reresection_index([str(s.get(SESSION_EVENT_COLUMN, "")) for s in sessions])
+    if re_index is not None and config.get("reresection_cavity") is not None:
+        reresection = (re_index, segmentations[re_index] == LABEL_CAVITY)
+        print(
+            f"re-resection after {sessions[re_index - 1]['id']} at day {float(config['reresection_time']):g}: cavity label "
+            f"{LABEL_CAVITY} of {sessions[re_index]['id']}, {int(reresection[1].sum())} voxels "
+            f"({int((reresection[1] & ~resection_cavity).sum())} outside the resection cavity)"
+        )
     for reference in references:
         if reference.n_relabelled:
             print(f"  {reference.session}: {reference.n_relabelled} necrotic voxels counted as cavity (earlier cavities)")
@@ -911,6 +939,8 @@ def main(argv: list[str] | None = None) -> int:
         epsilon_voxels = soft_dice_epsilon_voxels(params["voxel_size_mm"], soft_epsilon_ml)
         soft_dices = [dice_pair(mask, r.core, epsilon_voxels)[1] for mask, r in zip(model_masks, references, strict=True)]
         shown_dices, dice_name = soft_dices, "soft Dice core"
+    if session_weights is None:
+        session_weights = objective_weights(sessions, empty_core_sessions(references))
     weights = [float(session_weights.get(s["id"], 0.0)) for s in sessions]
     mean_dice = float(weighted_session_mean(shown_dices, weights))
     mean_note = weights_note(sessions, weights)
@@ -963,7 +993,7 @@ def main(argv: list[str] | None = None) -> int:
         run_dir / "model", sessions, fields, resection_cavity, labels, backgrounds, z, threshold,
         args.display_threshold, session_moments, session_postop_days, shown_dices, model_volumes, reference_volumes,
         curve_times, curve_volumes, params, stopping_time, args.columns, args.yscale, seed_voxels=seed_voxels,
-        dice_label=dice_name, title=f"mean {dice_name} {mean_dice:.3f} ({mean_note})",
+        dice_label=dice_name, title=f"mean {dice_name} {mean_dice:.3f} ({mean_note})", reresection=reresection,
     )
     write_json(
         run_dir / "run_summary.json",

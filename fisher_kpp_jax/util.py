@@ -75,8 +75,8 @@ def session_blocks(days: np.ndarray, max_gap: float = 1.0) -> list[tuple[float, 
 
 def mark_treatment_events(ax: Any, params: dict[str, Any]) -> None:
     """
-    Mark the treatment events of a run on a time axis: the resection as a
-    line, the radiotherapy days as lines split by whether chemotherapy is
+    Mark the treatment events of a run on a time axis: the resection and
+    a re-resection as lines, the radiotherapy days as lines split by whether chemotherapy is
     given the same day, and the chemotherapy-only days (daily sessions,
     many of them) as one shaded band per contiguous block of sessions.
     Every kind gets one legend entry; an untreated run (resection_time
@@ -85,11 +85,15 @@ def mark_treatment_events(ax: Any, params: dict[str, Any]) -> None:
     Args:
         ax: A matplotlib Axes with time in days on the x axis.
         params: The solver's resolved parameters (resection_time,
-            rt_times, chemo_times).
+            rt_times, chemo_times; reresection_time when the run has
+            one).
     """
     resection_time = float(params["resection_time"])
     if np.isfinite(resection_time):
         ax.axvline(resection_time, color=CAVITY_COLOR, linewidth=1.5, label="resection")
+    reresection_time = params.get("reresection_time")
+    if reresection_time is not None and np.isfinite(float(reresection_time)):
+        ax.axvline(float(reresection_time), color=CAVITY_COLOR, linewidth=1.5, linestyle="--", label="re-resection")
     rt_days = np.atleast_1d(np.asarray(params["rt_times"], dtype=np.float64))
     ct_days = np.atleast_1d(np.asarray(params["chemo_times"], dtype=np.float64))
     with_ct = np.isin(rt_days, ct_days)

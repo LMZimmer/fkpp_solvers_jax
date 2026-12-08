@@ -3,9 +3,9 @@
 Three solvers (``FKPPSolver``, ``TwoCompartmentWithNutrientFKPPSolver``,
 ``AnisotropicFKPPSolver``) share one parameter interface and return a
 ``Result``. Each has the treatment effects of a Stupp protocol built in
-(resection, chemotherapy, radiotherapy); the treatment parameters default
-to neutral values, and a run that leaves them neutral is the untreated run
-exactly. ``StuppFKPPSolver`` is a former name of ``FKPPSolver``, kept so
+(resection, an optional re-resection, chemotherapy, radiotherapy); the
+treatment parameters default to neutral values, and a run that leaves them
+neutral is the untreated run exactly. ``StuppFKPPSolver`` is a former name of ``FKPPSolver``, kept so
 that saved configs naming it still load. A solver is built from its
 parameters as one mapping or as keyword arguments, ``Solver(params)`` or
 ``Solver(**config)``; volumes (tissue maps, tensors, treatment maps) may be

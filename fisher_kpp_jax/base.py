@@ -73,12 +73,16 @@ HORIZON_KEYS: tuple[str, ...] = ("stopping_time", "time_after_resection")
 DEFAULT_STOPPING_TIME: float = 100.0  # days
 
 # The treatment parameters of every solver with their neutral defaults: a
-# run that gives none of them is untreated. The two volumes are the only
+# run that gives none of them is untreated. The volumes are the only
 # entries in which None stands for the neutral value (no cavity, no dose);
 # every other entry is neutral by its value.
 TREATMENT_DEFAULTS: dict[str, Any] = {
     "resection_time": np.inf,  # days; inf is never reached
     "resection_cavity": None,  # 3D bool or 0/1 array
+    # A second surgery: at reresection_time its cavity is emptied and
+    # removed from the domain as well, the first cavity staying removed.
+    "reresection_time": np.inf,  # days; inf is never reached
+    "reresection_cavity": None,  # 3D bool or 0/1 array
     "chemo_times": (),  # days, one per session
     "chemo_doses": (),  # mg/m^2 per session, one per chemo_times entry
     "chemo_kill_rate": 0.0,  # 1/day per mg/m^2
@@ -96,7 +100,15 @@ TREATMENT_DEFAULTS: dict[str, Any] = {
 
 # The treatment parameters holding volumes (part of every solver's
 # ``_VOLUME_KEYS``), given on the grid of the solver's reference volume.
-TREATMENT_VOLUME_KEYS: frozenset[str] = frozenset({"resection_cavity", "rt_dose"})
+TREATMENT_VOLUME_KEYS: frozenset[str] = frozenset({"resection_cavity", "reresection_cavity", "rt_dose"})
+
+# The cavity of each surgery with the parameter holding its time. A cavity
+# may be given as an array or as {"segmentation": <NIfTI path>, "label":
+# <int>} (``BaseFKPPSolver._load_volume_entry``).
+CAVITY_TIME_KEYS: dict[str, str] = {
+    "resection_cavity": "resection_time",
+    "reresection_cavity": "reresection_time",
+}
 
 # Parameters the solver may derive when the config does not give them;
 # their derived values are reported in Result.derived.
@@ -667,9 +679,12 @@ def _validate_treatment(
     same for every solver. Runs after the solver's own validation and after
     ``_resolve_horizon``.
 
-    A treatment volume (resection_cavity, rt_dose) that is given must be a
-    3D array with the 3D shape of the reference volume; one that is None is
-    not checked and stays None. The event times may be empty.
+    A treatment volume (resection_cavity, reresection_cavity, rt_dose) that
+    is given must be a 3D array with the 3D shape of the reference volume;
+    one that is None is not checked and stays None. The event times may be
+    empty. reresection_time is a nonnegative scalar that may be infinite
+    (never reached); a non-empty reresection_cavity needs a finite one that
+    is not before a finite resection_time.
 
     Args:
         parameters: Merged parameter dict with the horizon resolved.
@@ -677,17 +692,31 @@ def _validate_treatment(
         solver_name: Solver class name, used in error messages.
     """
     shape = tuple(parameters[reference_key].shape[:3])
-    if parameters["resection_cavity"] is not None:
-        cavity = _validate_volume(parameters, "resection_cavity", shape, reference_key, solver_name)
+    reresection_time = parameters["reresection_time"]
+    if not (np.isscalar(reresection_time) and reresection_time >= 0):
+        raise ValueError(
+            f"{solver_name}: reresection_time must be a nonnegative scalar (inf: no "
+            f"re-resection), got {reresection_time!r}."
+        )
+    for cavity_key, time_key in CAVITY_TIME_KEYS.items():
+        if parameters[cavity_key] is None:
+            continue
+        cavity = _validate_volume(parameters, cavity_key, shape, reference_key, solver_name)
         if cavity.dtype != bool and not np.isin(cavity, (0, 1)).all():
             raise ValueError(
-                f"{solver_name}: resection_cavity must be a binary (bool or 0/1) array."
+                f"{solver_name}: {cavity_key} must be a binary (bool or 0/1) array."
             )
-        if cavity.any() and not np.isfinite(parameters["resection_time"]):
+        if cavity.any() and not np.isfinite(parameters[time_key]):
             raise ValueError(
-                f"{solver_name}: a non-empty resection_cavity requires a finite "
-                "resection_time."
+                f"{solver_name}: a non-empty {cavity_key} requires a finite "
+                f"{time_key}."
             )
+    recavity = parameters["reresection_cavity"]
+    if recavity is not None and np.any(recavity) and reresection_time < parameters["resection_time"] < np.inf:
+        raise ValueError(
+            f"{solver_name}: reresection_time ({reresection_time!r}) must not be before "
+            f"resection_time ({parameters['resection_time']!r})."
+        )
 
     chemo_times = _validate_event_times(parameters, "chemo_times", solver_name)
     chemo_doses = _validate_nonnegative_sequence(parameters, "chemo_doses", solver_name)
@@ -897,30 +926,31 @@ class BaseFKPPSolver(ABC):
         """
         Resolve a volume entry of a config file for ``read_config``: a
         NIfTI path is made absolute (relative to base_dir, the config's
-        directory), None stays None. The cavity entry is
-        ``{"segmentation": <NIfTI path>, "label": <int>}`` with the path
+        directory), None stays None. A cavity entry (``CAVITY_TIME_KEYS``)
+        is ``{"segmentation": <NIfTI path>, "label": <int>}`` with the path
         made absolute.
         """
         if value is None:
             return None
-        if key != "resection_cavity":
+        if key not in CAVITY_TIME_KEYS:
             return resolve_config_path(value, base_dir, f"{where}: {key}")
         if not isinstance(value, Mapping) or set(value) != {"segmentation", "label"}:
             raise ValueError(
-                f"{where}: resection_cavity must be an object "
+                f"{where}: {key} must be an object "
                 '{"segmentation": <NIfTI path>, "label": <int>}.'
             )
         return {
             "segmentation": resolve_config_path(
-                value["segmentation"], base_dir, f"{where}: resection_cavity segmentation"
+                value["segmentation"], base_dir, f"{where}: {key} segmentation"
             ),
             "label": int(value["label"]),
         }
 
     def _load_volume_entry(self, key: str, value: Any) -> tuple[NDArray, Any] | None:
         """
-        Load one volume parameter given as a NIfTI path, or the cavity
-        given as ``{"segmentation": <NIfTI path>, "label": <int>}``: the
+        Load one volume parameter given as a NIfTI path, or a cavity
+        (``CAVITY_TIME_KEYS``) given as
+        ``{"segmentation": <NIfTI path>, "label": <int>}``: the
         boolean mask of the label in the segmentation (values rounded to
         the nearest integer first).
 
@@ -934,10 +964,10 @@ class BaseFKPPSolver(ABC):
             or None if the value is neither (an array passes through
             unchanged).
         """
-        if key == "resection_cavity" and isinstance(value, Mapping):
+        if key in CAVITY_TIME_KEYS and isinstance(value, Mapping):
             if set(value) != {"segmentation", "label"}:
                 raise ValueError(
-                    f"{type(self).__name__}: resection_cavity must be an array or "
+                    f"{type(self).__name__}: {key} must be an array or "
                     '{"segmentation": <NIfTI path>, "label": <int>}.'
                 )
             image = nib.load(str(value["segmentation"]))
@@ -1030,7 +1060,8 @@ class BaseFKPPSolver(ABC):
         Whether the run has any treatment, decided on the host from the
         parameter values alone::
 
-            treated = the cavity is given and not empty
+            treated = a cavity (the resection's or the re-resection's)
+                      is given and not empty
                    or (chemo_kill_rate > 0 and any chemo dose is nonzero)
                    or (rt_alpha > 0 and the dose map is given and not zero)
 
@@ -1041,9 +1072,10 @@ class BaseFKPPSolver(ABC):
         update alone and builds no treatment volume.
         """
         params = self.params
-        cavity = params["resection_cavity"]
-        if cavity is not None and np.any(cavity):
-            return True
+        for cavity_key in CAVITY_TIME_KEYS:
+            cavity = params[cavity_key]
+            if cavity is not None and np.any(cavity):
+                return True
         chemo_doses = np.asarray(params["chemo_doses"], dtype=np.float64)
         if float(params["chemo_kill_rate"]) > 0 and np.any(chemo_doses):
             return True
@@ -1079,13 +1111,28 @@ class BaseFKPPSolver(ABC):
             dose_lowres = np.clip(self._downsample(dose, factor), 0, None)
         return cavity_lowres, dose_lowres
 
+    def _reresection_cavity_field(self) -> NDArray | None:
+        """
+        The re-resection cavity on the low-resolution grid, downsampled
+        and thresholded like the resection cavity
+        (``_treatment_fields``), or None when the run has none
+        (reresection_cavity not given, or empty at either resolution).
+        """
+        params = self.params
+        if params["reresection_cavity"] is None:
+            return None
+        cavity = np.asarray(params["reresection_cavity"], dtype=np.float64)
+        cavity_lowres = self._downsample(cavity, params["resolution_factor"]) >= 0.5
+        return cavity_lowres if cavity_lowres.any() else None
+
     def _build_treatment_constants(
         self, cavity_host: NDArray, dose_host: NDArray
     ) -> dict[str, Any]:
         """
         Build the treatment device inputs of a treated run on the cropped
         grid (the keys of ``solvers._TreatmentConstants`` other than
-        'post_resection').
+        'post_resection' and the three of a re-resection, which
+        ``_run_device_loop`` adds).
 
         Args:
             cavity_host: Boolean cavity mask on the cropped grid.
@@ -1440,6 +1487,21 @@ class BaseFKPPSolver(ABC):
                 constants["post_resection"] = self._structural_constants(
                     box, np.logical_and(valid_mask_host, ~cavity_host)
                 )
+                # A re-resection adds its time, its cavity and a third
+                # structure with both cavities removed from the valid
+                # mask; a run without one holds none of the three keys
+                # and compiles the step without the second surgery.
+                recavity_lowres = self._reresection_cavity_field()
+                if recavity_lowres is not None:
+                    recavity_host = recavity_lowres[box]
+                    constants["reresection_time"] = self._dynamic_scalar(
+                        params["reresection_time"]
+                    )
+                    constants["reresection_cavity"] = jnp.asarray(recavity_host)
+                    constants["post_reresection"] = self._structural_constants(
+                        box,
+                        np.logical_and(valid_mask_host, ~np.logical_or(cavity_host, recavity_host)),
+                    )
                 step_func = self._treated_step_func
             # shared is merged last so a stray solver key can never
             # overwrite a shared entry.
@@ -1625,6 +1687,8 @@ class BaseFKPPSolver(ABC):
         run, a second time with the cavity removed from that mask; the
         second result is the 'post_resection' entry of the constants, which
         the treated step substitutes for the first from the resection on.
+        A run with a re-resection calls it a third time with both cavities
+        removed ('post_reresection', substituted from the re-resection on).
 
         Args:
             box: Slices of the tissue bounding box; the solver's host

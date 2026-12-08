@@ -90,7 +90,10 @@ class _TreatmentConstants(TypedDict, total=False):
     Device constants of a treated run, built by the base solver
     (``BaseFKPPSolver._build_treatment_constants`` and the constants
     assembly in ``_run_device_loop``) and consumed by ``_treated_step``.
-    All of them are present in a treated run and none in an untreated one.
+    All of them are present in a treated run and none in an untreated one,
+    except the three of a re-resection (reresection_time,
+    reresection_cavity, post_reresection), which only a run with a
+    non-empty re-resection cavity holds.
 
     Attributes:
         resection_time: Resection time in days, 0-d scalar at the state
@@ -113,6 +116,12 @@ class _TreatmentConstants(TypedDict, total=False):
             the valid mask, under the same keys as their pre-resection
             counterparts in the flat dict; every face touching a cavity
             voxel is zero in them.
+        reresection_time: Re-resection time in days, 0-d scalar at the
+            state dtype.
+        reresection_cavity: Boolean cavity mask of the re-resection on
+            the cropped grid.
+        post_reresection: Like post_resection, built with both cavities
+            removed from the valid mask.
     """
 
     resection_time: jax.Array
@@ -124,6 +133,9 @@ class _TreatmentConstants(TypedDict, total=False):
     rt_times: jax.Array
     rt_log_kill: jax.Array
     post_resection: dict[str, Any]
+    reresection_time: jax.Array
+    reresection_cavity: jax.Array
+    post_reresection: dict[str, Any]
 
 
 class _SingleFieldSpecificConstants(TypedDict):
@@ -340,7 +352,9 @@ def _treated_step(
       1. post = t1 >= resection_time; from that step on the model's
          structural constants are the ``post_resection`` set, in which the
          cavity is removed from the valid mask (no flux across a face
-         touching a cavity voxel);
+         touching a cavity voxel); with a re-resection,
+         post_re = t1 >= reresection_time, and from that step on they are
+         the ``post_reresection`` set, in which both cavities are removed;
       2. the model's update, the explicit Euler step at the pre-step
          state, on these constants;
       3. for every field in killed, the chemotherapy impulse
@@ -359,11 +373,16 @@ def _treated_step(
       4. for every field in cleared, the resection projection
          field <- 0 inside the cavity, for every step with post
          (idempotent), so that the cavity is empty at the end of every
-         post-resection step.
+         post-resection step; with a re-resection, also field <- 0
+         inside its cavity for every step with post_re.
 
     Every treatment term is evaluated in every step; the function has no
-    branch. A run whose treatment values are all neutral never gets here:
-    the base solver compiles the model's update alone for it.
+    branch on a traced value. The re-resection terms are part of the
+    compiled step only when the constants hold them (decided when the
+    step is traced, from the keys), so a run without a re-resection
+    compiles and computes exactly the step without one. A run whose
+    treatment values are all neutral never gets here: the base solver
+    compiles the model's update alone for it.
 
     Args:
         state: The model's state dict.
@@ -374,7 +393,7 @@ def _treated_step(
         killed: State keys the chemotherapy and radiotherapy impulses act
             on.
         cleared: State keys the resection projection empties inside the
-            cavity.
+            cavity (of the resection and of the re-resection).
         sink: State key that receives the killed cells of every killed
             field, or None when they leave the system. The sink must not
             be a killed field.
@@ -394,6 +413,17 @@ def _treated_step(
         pre_resection,
         post_resection,
     )
+    resected = jnp.logical_and(post, constants["cavity"])
+    if "post_reresection" in constants:
+        post_re = t1 >= constants["reresection_time"]
+        structural = jax.tree_util.tree_map(
+            lambda current, re_value: jnp.where(post_re, re_value, current),
+            structural,
+            constants["post_reresection"],
+        )
+        resected = jnp.logical_or(
+            resected, jnp.logical_and(post_re, constants["reresection_cavity"])
+        )
     new_state = dict(update(state, {**constants, **structural}, step_index))
 
     exposure = chemo_exposure(
@@ -415,7 +445,6 @@ def _treated_step(
         if sink is not None:
             new_state[sink] = new_state[sink] + (before - after)
 
-    resected = jnp.logical_and(post, constants["cavity"])
     for key in cleared:
         new_state[key] = jnp.where(resected, 0, new_state[key])
     return new_state
@@ -526,8 +555,9 @@ class FKPPSolver(BaseFKPPSolver):
 
     Treatment parameters (``TREATMENT_KEYS``, the same for every solver).
     None of them is required: each defaults to a neutral value
-    (resection_time inf, no resection_cavity, no chemo_times and
-    chemo_doses, chemo_kill_rate 0, no rt_times, no rt_dose, rt_alpha 0),
+    (resection_time inf, no resection_cavity, reresection_time inf, no
+    reresection_cavity, no chemo_times and chemo_doses, chemo_kill_rate 0,
+    no rt_times, no rt_dose, rt_alpha 0),
     and a parameter given as None takes its default. A treatment is
     switched off by its values, not by omitting a key: an all-False (or
     no) resection_cavity leaves the dynamics untouched, an empty
@@ -540,7 +570,8 @@ class FKPPSolver(BaseFKPPSolver):
     is the untreated run exactly: the solver compiles the update of the
     continuous model alone and builds no treatment volume (see
     ``BaseFKPPSolver._is_treated``). A non-empty resection_cavity needs a
-    finite resection_time.
+    finite resection_time, a non-empty reresection_cavity a finite
+    reresection_time that is not before a finite resection_time.
 
     The horizon is given as ``stopping_time`` or, relative to the
     surgery, as ``time_after_resection`` (the run then ends at
@@ -551,8 +582,9 @@ class FKPPSolver(BaseFKPPSolver):
     maps: ``rt_dose`` (Gy, TOTAL over all fractions) directly, and
     ``resection_cavity`` as ``{"segmentation": <NIfTI path>, "label":
     <int>}``, the cavity being the voxels carrying that label (values
-    rounded to the nearest integer first). Both may also be given as
-    arrays, on the grid of the tissue maps.
+    rounded to the nearest integer first); ``reresection_cavity`` takes
+    the same form. All may also be given as arrays, on the grid of the
+    tissue maps.
 
     Chemotherapy acts through the drug concentration C(t), in which each
     session j at chemo_times[j] deposits its dose chemo_doses[j] (mg/m^2)
@@ -586,7 +618,11 @@ class FKPPSolver(BaseFKPPSolver):
          t1 >= resection_time, and from the same step on the face
          diffusivities switch to a post-resection set in which every face
          touching a cavity voxel is zero (zero-flux Neumann on the cavity
-         boundary).
+         boundary). A re-resection (a second surgery) does the same with
+         reresection_cavity from reresection_time on: u <- 0 inside it,
+         and the faces switch to a set in which every face touching a
+         voxel of either cavity is zero; the first cavity stays empty and
+         closed.
     """
 
     _REQUIRED: ClassVar[frozenset[str]] = frozenset(
@@ -708,7 +744,8 @@ class TwoCompartmentWithNutrientFKPPSolver(BaseFKPPSolver):
     field inside the cavity in every step, and the cavity is removed from
     the tissue mask of the tumor faces and of the nutrient faces, so no
     tumor or nutrient flux crosses the cavity boundary: the cavity behaves
-    like CSF. The proliferative seed is cut to the same tissue mask as the
+    like CSF; a re-resection treats its cavity the same way from
+    reresection_time on. The proliferative seed is cut to the same tissue mask as the
     nutrient (``BaseFKPPSolver._gaussian_seed``).
     """
 
@@ -848,7 +885,8 @@ class AnisotropicFKPPSolver(BaseFKPPSolver):
     the event order are those of ``FKPPSolver`` (see its docstring), the
     treatment volumes on the grid of the first three dimensions of the
     tensor field. The post-resection faces are zero wherever they touch a
-    cavity voxel. A run whose whole tumor lies inside the cavity is left
+    cavity voxel, after a re-resection wherever they touch a voxel of
+    either cavity. A run whose whole tumor lies inside the cavity is left
     with a zero field after the resection and completes normally with the
     stopping criterion "time".
     """

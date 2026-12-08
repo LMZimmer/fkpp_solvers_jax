@@ -21,6 +21,8 @@
   "resection_time": 100.0,
   "time_after_resection": 260.0,
   "resection_cavity": null,
+  "reresection_time": "inf",
+  "reresection_cavity": null,
   "chemo_times": [
     114.0,
     115.0,

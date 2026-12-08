@@ -25,7 +25,7 @@ three ways:
   the solver loads them at construction. A volume that was given as an
   array is recorded as ``VOLUME_IN_MEMORY`` and cannot be reloaded. The
   resection cavity is an entry ``{"segmentation": <NIfTI path>, "label":
-  <int>}``; the solver class's ``_resolve_config_volume`` resolves the
+  <int>}``, and so is the re-resection cavity; the solver class's ``_resolve_config_volume`` resolves the
   volume entries.
 - Derived values (a ``stopping_time`` that was not given: the horizon
   then follows from ``time_after_resection`` or is the default; a

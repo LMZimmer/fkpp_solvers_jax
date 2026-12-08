@@ -38,6 +38,8 @@
   "min_tissue_fraction": 0.1,
   "resection_time": "inf",
   "resection_cavity": null,
+  "reresection_time": "inf",
+  "reresection_cavity": null,
   "chemo_times": [],
   "chemo_doses": [],
   "chemo_kill_rate": 0.0,
