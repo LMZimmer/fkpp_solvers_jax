@@ -9,7 +9,7 @@ one is visible, on the CPU otherwise.
 | Class | Model | Status |
 | --- | --- | --- |
 | `FKPPSolver` | isotropic growth and diffusion on white/gray matter maps | checked against a reference solve |
-| `TwoCompartmentWithNutrientFKPPSolver` | proliferative and necrotic cells with a nutrient field | **not verified yet** |
+| `TwoCompartmentWithNutrientFKPPSolver` | proliferative and necrotic cells with a nutrient field | checked against a reference solve |
 | `AnisotropicFKPPSolver` | diffusion along a DTI tensor field | **not verified yet** |
 
 Every solver can also apply a Stupp protocol (resection, chemotherapy,
@@ -43,28 +43,29 @@ comments; an unknown key raises.
 
 ## Fit a patient with CMA-ES
 
-`scripts/patient_cmaes_fit.py` searches the parameters of a search space so
-that the simulated tumour overlaps the patient's segmentations (Dice) at
-every exam.
+`scripts/predict_gbm_cmaes_fit.py` fits the plain `FKPPSolver` (no
+treatments) to one patient's pre-operative tumour segmentation. CMA-ES
+searches the parameters of a search space so that the tumour grown from a
+seed overlaps the segmented tumour core (Dice) at the scan. The script is
+named after the cohort it was written for and works on any patient folder
+of the layout below.
 
 ### 1. Patient data
 
 ```
-<patient-root>/<patient>/<pre-op session>/tissue_segmentation/{gm,wm}_pbmap.nii.gz
-<patient-root>/<patient>/<pre-op session>/tumor_segmentation/tumor_seg.nii.gz
-<patient-root>/<patient>/<later session>/longitudinal/recurrence_preop.nii.gz
-<patient-root>/<patient>/<CRT start session>/longitudinal/dose_warped_longitudinal.nii.gz
+<data-root>/<patient>/wm_pbmap.nii.gz     white matter probability map
+<data-root>/<patient>/gm_pbmap.nii.gz     gray matter probability map
+<data-root>/<patient>/tumor_seg.nii.gz    labels: 1 necrotic, 2 edema, 3 enhancing
 ```
 
-plus a tsv (`--session-labels`) with the columns `subject`, `session`,
-`label` (`preop`, `postop`, `follow-up`) and `date`. Segmentation labels:
-1 necrotic, 2 edema, 3 enhancing, 4 cavity.
+All three on one grid. The tumour core that is fitted is labels 1 and 3.
 
 ### 2. Search space
 
 A JSON file. An entry with `min`, `max` and `scale` is fitted, any other
-entry is held fixed. The default for `FKPPSolver` is
-`fisher_kpp_jax/search_spaces/patient_fit_search_space.json`:
+entry is held fixed. The default is
+`fisher_kpp_jax/search_spaces/patient_fit_search_space.json`; the entries
+this fit uses are:
 
 ```json
 {
@@ -77,67 +78,57 @@ entry is held fixed. The default for `FKPPSolver` is
   "seed_bbox_x": {"min": 0.0, "max": 1.0, "scale": "linear"},
   "seed_bbox_y": {"min": 0.0, "max": 1.0, "scale": "linear"},
   "seed_bbox_z": {"min": 0.0, "max": 1.0, "scale": "linear"},
-  "rt_alpha": {"min": 1e-05, "max": 0.1, "scale": "log"},
-  "chemo_kill_rate": {"min": 1e-05, "max": 0.01, "scale": "log"},
-  "diffusivity_ratio": 10.0,
-  "rt_alpha_beta_ratio": 8.0,
-  "chemo_decay_rate": 9.24,
-  "gaussian_seed_scale": 1.0
+  "diffusivity_ratio": 10.0
 }
 ```
 
 The script turns these into solver parameters: front speed and width give
 the diffusivity and growth rate, the seed entries give the seed's size and
-position inside the pre-op tumour, and the growth length gives the time
-from the seed to the pre-op scan. To change what is fitted, copy the file
-and edit the ranges, or replace a range by a number to fix it.
+its position inside the tumour core, and the growth length gives the time
+from the seed to the scan. The default file also holds treatment entries,
+which this fit leaves out. To change what is fitted, copy the file and edit
+the ranges, or replace a range by a number to fix it.
 
 ### 3. Run
 
 ```bash
-python scripts/patient_cmaes_fit.py fit \
-    --name fit_sub-22 \
-    --output-dir /path/to/fits \
-    --patient sub-22 \
-    --patient-root /path/to/processed \
-    --session-labels /path/to/session_labels.tsv \
-    --sessions 01-08 \
-    --solver standard \
+python scripts/predict_gbm_cmaes_fit.py fit \
+    --patient Patient-001 \
+    --data-root /path/to/patients \
+    --output-dir /path/to/output \
     --search-space fisher_kpp_jax/search_spaces/patient_fit_search_space.json \
-    --no-sweep-init \
-    --gpus 0,1
+    --n-seeds 1 \
+    --gpus 0
 ```
 
-- `--solver standard` is `FKPPSolver`.
-- `--sessions` takes a range (`01-08`) or a list (`ses-01,ses-02,ses-04`).
-- `--no-sweep-init` starts from the centre of the search space.
+- `--n-seeds` is the number of tumour seeds (default 2).
 - `--gpus` starts one worker per listed device.
-- `--n-seeds 2` fits two seeds instead of one.
-- `--objective preop` fits the pre-op scan alone, without treatments.
 - `--resume` continues an interrupted fit.
-- Replace `fit` by `starts` (and drop `--name`, `--output-dir`, `--gpus`)
-  to check the inputs without running anything.
+- `queue --gpus 0,1` instead of `fit --patient ...` fits every patient
+  folder under `--data-root`, one fit at a time per listed GPU.
 - If a GPU worker reports that it runs on the CPU, launch with
   `env -u LD_LIBRARY_PATH python ...`.
 
 ### 4. When it stops
 
-A run stops when both hold: the best loss improved by less than 0.001 over
+A fit stops when both hold: the best loss improved by less than 0.001 over
 the last 20 generations, and the search has narrowed every parameter to
 within 1 % of its range. Otherwise it stops after `--generations` (default
 200). `--stop-window 0` switches the rule off.
 
 ### 5. Results
 
-In `<output-dir>/<name>/`:
+In `<output-dir>/`:
 
-- `summary.json`: the best parameters, loss and per-exam Dice;
-- `restart_0/evaluations.csv`: every evaluation;
-- `best/`: the best run solved again, with one density volume per exam.
+- `predictions/<patient>/fkpp_1seed_pred.nii.gz`: the fitted tumour cell
+  density at the scan;
+- `predictions/<patient>/fkpp_1seed_parameters.json`: the fitted parameters
+  and the Dice;
+- `fits/<patient>_1seed/`: the fit itself, with `summary.json` (best
+  parameters and loss) and `restart_0/evaluations.csv` (every evaluation).
 
-`python scripts/visualize_patient_best_run.py --fit-dir <dir> --output-dir
-<dir>` renders the best run as PDFs.
+### Fits with treatments
 
-Full detail on every option is in the docstring of
-`scripts/patient_cmaes_fit.py` and in `python scripts/patient_cmaes_fit.py
-fit --help`.
+`scripts/patient_cmaes_fit.py` fits a whole series of exams with resection,
+chemotherapy and radiotherapy. It needs dated sessions, a post-operative
+segmentation and a dose map; see its docstring.
