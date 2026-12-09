@@ -37,8 +37,11 @@ solver, and the comparison table against the GliODIL reference.
 
 Two-compartment section (``--solvers two_compartment``). There is no
 external reference for TwoCompartmentWithNutrientFKPPSolver; the stored
-fields are a regression baseline of fisher_kpp_jax itself, taken on
-2026-09-29 before the treatment extension. The run is the class default
+fields are a regression baseline of fisher_kpp_jax itself, first taken on
+2026-09-29 before the treatment extension and retaken on 2026-12-09 with
+the seed cut to the tissue (the necrotic field lost the 70.6 mass units
+that the uncut seed left in 345 cells outside the tissue; the other two
+fields are unchanged). The run is the class default
 config fisher_kpp_jax/configs/TwoCompartmentWithNutrientFKPPSolver.json
 (the same tissue maps, D, rho, seed and grid as FKPPSolver.json plus the
 placeholder nutrient and necrosis values) solved once at f64 on the GPU
